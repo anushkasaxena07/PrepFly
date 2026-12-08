@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import AI_INTERVIEWER, { INTERVIEWER_PERSONALITIES, getInterviewerPersonality } from '../config/aiInterviewerConfig';
 import { attachStreamToMediaElement } from '../utils/mediaPlayback';
-import { executeResumeUploadOrRetry } from '../utils/resumeWorkflow';
+import { executeResumeUploadOrRetry, useResumeFallbackSession } from '../utils/resumeWorkflow';
 import { BACKEND_URL } from '../config/apiConfig';
 import { usePrepFlyTheme } from './ui/ThemeContext';
 import { AVA_AVATAR_DARK, AVA_AVATAR_SUNRISE } from '../assets/avaAvatarAssets';
@@ -890,7 +890,7 @@ export default function AvaTab({ apiFetch, isLoggedIn, user = {} }) {
   };
 
   // Step 3 -> 4: Start Interview & Loading Flow
-  const triggerStartInterview = async (overrideSetupMode = null, forceFreshUpload = false) => {
+  const triggerStartInterview = async (overrideSetupMode = null, forceFreshUpload = false, useFallbackJob = false) => {
     if (isStartingRef.current) return;
     if (!consentGiven) {
       setSetupError({
@@ -932,24 +932,30 @@ export default function AvaTab({ apiFetch, isLoggedIn, user = {} }) {
               headers: { ...authHeaders, ...(opts.headers || {}) },
             });
 
-        const wfResult = await executeResumeUploadOrRetry({
-          file: resumeFile,
-          existingJobId: forceFreshUpload ? null : activeResumeJobId,
-          existingJobToken: forceFreshUpload ? null : activeResumeJobToken,
-          userId: resolvedUserId,
-          consentGiven: true,
-          requestFn,
-          onProgress: (prog) => {
-            if (prog.jobId) setActiveResumeJobId(prog.jobId);
-            if (prog.jobToken) setActiveResumeJobToken(prog.jobToken);
-            setResumeProgress({
-              stage: prog.stage || "",
-              label: prog.label || "",
-              uploadPct: prog.uploadPct ?? 0,
-              parsePct: prog.parsePct ?? 0,
+        const wfResult = (useFallbackJob && activeResumeJobId)
+          ? await useResumeFallbackSession({
+              jobId: activeResumeJobId,
+              jobToken: activeResumeJobToken,
+              requestFn,
+            })
+          : await executeResumeUploadOrRetry({
+              file: resumeFile,
+              existingJobId: forceFreshUpload ? null : activeResumeJobId,
+              existingJobToken: forceFreshUpload ? null : activeResumeJobToken,
+              userId: resolvedUserId,
+              consentGiven: true,
+              requestFn,
+              onProgress: (prog) => {
+                if (prog.jobId) setActiveResumeJobId(prog.jobId);
+                if (prog.jobToken) setActiveResumeJobToken(prog.jobToken);
+                setResumeProgress({
+                  stage: prog.stage || "",
+                  label: prog.label || "",
+                  uploadPct: prog.uploadPct ?? 0,
+                  parsePct: prog.parsePct ?? 0,
+                });
+              },
             });
-          },
-        });
 
         if (!wfResult.ok) {
           clearInterval(interval);
@@ -958,6 +964,7 @@ export default function AvaTab({ apiFetch, isLoggedIn, user = {} }) {
           setSetupError({
             message: wfResult.error || "Resume parsing failed temporarily.",
             retryable: wfResult.retryable !== false,
+            fallbackAvailable: Boolean(wfResult.fallbackAvailable),
             step: wfResult.step || "resume_parse",
           });
           setStep("resume_upload");
@@ -1750,7 +1757,7 @@ export default function AvaTab({ apiFetch, isLoggedIn, user = {} }) {
                 <div style={{ fontSize: "13px", color: "#991b1b", textAlign: "left" }}>
                   <strong style={{ color: "#dc2626" }}>Upload / Parse Interrupted:</strong> {setupError.message}
                 </div>
-                <div style={{ display: "flex", gap: "8px" }}>
+                <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
                   {setupError.retryable && (resumeFile || activeResumeJobId) && (
                     <button
                       type="button"
@@ -1759,6 +1766,16 @@ export default function AvaTab({ apiFetch, isLoggedIn, user = {} }) {
                       style={{ padding: "8px 14px", borderRadius: "10px", background: "#6d28d9", color: "#ffffff", border: "none", fontWeight: 800, fontSize: "12px", cursor: isProcessingResume ? "wait" : "pointer", opacity: isProcessingResume ? 0.65 : 1 }}
                     >
                       {isProcessingResume ? "Retrying..." : "Retry Resume Parse"}
+                    </button>
+                  )}
+                  {setupError.fallbackAvailable && activeResumeJobId && (
+                    <button
+                      type="button"
+                      disabled={isProcessingResume}
+                      onClick={() => triggerStartInterview("resume", false, true)}
+                      style={{ padding: "8px 14px", borderRadius: "10px", background: "#0f766e", color: "#ffffff", border: "none", fontWeight: 800, fontSize: "12px", cursor: isProcessingResume ? "wait" : "pointer", opacity: isProcessingResume ? 0.65 : 1 }}
+                    >
+                      Continue With Extracted Resume
                     </button>
                   )}
                   <button type="button" onClick={() => { setSetupError(null); setSetupMode("non_resume"); setResumeFile(null); setActiveResumeJobId(null); }} style={{ padding: "8px 14px", borderRadius: "10px", background: "#ffffff", color: "#0f172a", border: "1px solid #cbd5e1", fontWeight: 700, fontSize: "12px", cursor: "pointer" }}>

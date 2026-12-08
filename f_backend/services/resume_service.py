@@ -556,17 +556,19 @@ def _extract_gemini_api_key(chat_model: Any) -> str:
     return ""
 
 
-def _bind_resume_runner(client: Any, timeout_s: float) -> Any:
-    """Binds bounded timeout and structured JSON mode to real LangChain Gemini clients cleanly."""
+def _bind_resume_runner(client: Any, timeout_s: float, use_json_mime: bool = True) -> Any:
+    """Binds bounded timeout and optional structured JSON mode to real LangChain Gemini clients cleanly."""
     if isinstance(client, NonCallableMock) or not hasattr(client, "bind"):
         return client
-    try:
-        return client.bind(timeout=float(timeout_s), response_mime_type="application/json")
-    except Exception:
+    if use_json_mime:
         try:
-            return client.bind(timeout=float(timeout_s))
+            return client.bind(timeout=float(timeout_s), response_mime_type="application/json")
         except Exception:
-            return client
+            pass
+    try:
+        return client.bind(timeout=float(timeout_s))
+    except Exception:
+        return client
 
 
 def _execute_parse_resume_content(
@@ -660,7 +662,8 @@ Expected JSON Schema:
             "prompt_version": RESUME_PARSE_PROMPT_VERSION,
         }
 
-    primary_runner = _bind_resume_runner(chat_model, PRIMARY_ATTEMPT_TIMEOUT_S)
+    primary_use_json_mime = True
+    primary_runner = _bind_resume_runner(chat_model, PRIMARY_ATTEMPT_TIMEOUT_S, use_json_mime=primary_use_json_mime)
 
     # Phase A: Bounded primary attempts with jittered exponential backoff + Retry-After respect
     for attempt in range(max_attempts):
@@ -669,7 +672,7 @@ Expected JSON Schema:
             break
         retry_count = attempt
         attempt_timeout = PRIMARY_ATTEMPT_TIMEOUT_S if attempt == 0 else max(2.0, min(PRIMARY_ATTEMPT_TIMEOUT_S, PRIMARY_BUDGET_SECONDS - elapsed))
-        attempt_runner = _bind_resume_runner(chat_model, attempt_timeout) if attempt > 0 else primary_runner
+        attempt_runner = _bind_resume_runner(chat_model, attempt_timeout, use_json_mime=primary_use_json_mime) if (attempt > 0 or not primary_use_json_mime) else primary_runner
         try:
             with _GEMINI_PARSE_SEMAPHORE:
                 response = attempt_runner.invoke([HumanMessage(content=prompt_to_send)])
@@ -704,6 +707,9 @@ Expected JSON Schema:
                 err_kind,
                 str(err)[:160],
             )
+            if "response_mime_type" in str(err).lower() and primary_use_json_mime and attempt < max_attempts - 1:
+                primary_use_json_mime = False
+                continue
             if is_permanent_gemini_error(err):
                 saw_permanent_error = True
                 break
@@ -905,6 +911,81 @@ def _update_job_stage(job_id: str, status: str, stage: str, progress: Optional[i
         job["updated_at"] = datetime.now(timezone.utc).isoformat()
 
 
+def _classify_safe_failure_code(exc: BaseException) -> str:
+    """Returns a non-secret categorical code describing why AI parsing failed."""
+    if getattr(exc, "details", None) == "persistence_failed":
+        return "persistence_failed"
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("api_key_invalid", "api key not valid", "invalid api key", "401", "unauthenticated")):
+        return "api_key_invalid"
+    if any(tok in msg for tok in ("permission_denied", "permission denied", "403")):
+        return "permission_denied"
+    if any(tok in msg for tok in ("504", "deadline", "timeout", "timed out")):
+        return "timeout"
+    if any(tok in msg for tok in ("503", "429", "unavailable", "resource_exhausted")):
+        return "service_unavailable"
+    if int(getattr(exc, "status_code", 503)) == 502:
+        return "configuration_rejected"
+    return "parse_failed"
+
+
+def _create_session_from_resume_data(
+    raw_text: str,
+    structured: Dict[str, Any],
+    ats_score: Optional[Any],
+    user_id: Any,
+    org_id: Any,
+    model_used: str,
+) -> tuple[str, Optional[str]]:
+    """Persists a new resume-backed interview session and resolves candidate display name."""
+    from services.identity_service import resolve_candidate_display_name
+
+    supabase = get_supabase()
+    user_payload = {"sub": user_id, "organization_id": org_id} if user_id else None
+    display_name, display_name_source = resolve_candidate_display_name(
+        user_payload=user_payload,
+        user_id=user_id,
+        parsed_resume=structured,
+        supabase_client=supabase,
+    )
+    session_id = str(uuid.uuid4())
+    now_iso = datetime.now(timezone.utc).isoformat()
+    session_data = {
+        "session_id": session_id,
+        "resume_text": raw_text,
+        "resume_snapshot_json": json.dumps(structured),
+        "question_index": 0,
+        "questions": [],
+        "responses": [],
+        "feedbacks": [],
+        "active": True,
+        "status": "created",
+        "mode": "resume",
+        "role": "Resume Based",
+        "level": "Mid",
+        "interview_mode": "resume",
+        "total_questions": 10,
+        "ats_score": ats_score,
+        "structured_resume": json.dumps(structured),
+        "display_name": display_name,
+        "display_name_source": display_name_source,
+        "report_status": "pending",
+        "model_used": model_used,
+        "prompt_versions_json": json.dumps({"resume_parse": RESUME_PARSE_PROMPT_VERSION}),
+        "consent_given": 1,
+        "consent_timestamp": now_iso,
+        "privacy_policy_version": "DPDP-2023-v1.0",
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    }
+    if user_id:
+        session_data["user_id"] = user_id
+    if org_id:
+        session_data["organization_id"] = org_id
+    supabase.table("sessions").insert(session_data).execute()
+    return session_id, display_name
+
+
 def _run_resume_job(job_id: str, raw_text: str, user_id: Any, org_id: Any, chat_model: Any, create_session: bool) -> None:
     started = time.monotonic()
     _update_job_stage(job_id, status="parsing", stage="parsing", progress=40)
@@ -921,50 +1002,14 @@ def _run_resume_job(job_id: str, raw_text: str, user_id: Any, org_id: Any, chat_
         _update_job_stage(job_id, status="persisting", stage="persisting", progress=88)
 
         if create_session:
-            from services.identity_service import resolve_candidate_display_name
-            supabase = get_supabase()
-            user_payload = {"sub": user_id, "organization_id": org_id} if user_id else None
-            display_name, display_name_source = resolve_candidate_display_name(
-                user_payload=user_payload,
+            session_id, display_name = _create_session_from_resume_data(
+                raw_text=raw_text,
+                structured=structured,
+                ats_score=ats_score,
                 user_id=user_id,
-                parsed_resume=structured,
-                supabase_client=supabase,
+                org_id=org_id,
+                model_used=parse_result.get("model_used"),
             )
-            session_id = str(uuid.uuid4())
-            now_iso = datetime.now(timezone.utc).isoformat()
-            session_data = {
-                "session_id": session_id,
-                "resume_text": raw_text,
-                "resume_snapshot_json": json.dumps(structured),
-                "question_index": 0,
-                "questions": [],
-                "responses": [],
-                "feedbacks": [],
-                "active": True,
-                "status": "created",
-                "mode": "resume",
-                "role": "Resume Based",
-                "level": "Mid",
-                "interview_mode": "resume",
-                "total_questions": 10,
-                "ats_score": ats_score,
-                "structured_resume": json.dumps(structured),
-                "display_name": display_name,
-                "display_name_source": display_name_source,
-                "report_status": "pending",
-                "model_used": parse_result.get("model_used"),
-                "prompt_versions_json": json.dumps({"resume_parse": RESUME_PARSE_PROMPT_VERSION}),
-                "consent_given": 1,
-                "consent_timestamp": now_iso,
-                "privacy_policy_version": "DPDP-2023-v1.0",
-                "created_at": now_iso,
-                "updated_at": now_iso,
-            }
-            if user_id:
-                session_data["user_id"] = user_id
-            if org_id:
-                session_data["organization_id"] = org_id
-            supabase.table("sessions").insert(session_data).execute()
 
         with _RESUME_JOBS_LOCK:
             job = _RESUME_JOBS.get(job_id)
@@ -988,6 +1033,7 @@ def _run_resume_job(job_id: str, raw_text: str, user_id: Any, org_id: Any, chat_
         retryable = bool(getattr(exc, "retryable", True))
         terminal_status = "retryable_failed" if retryable else "permanently_failed"
         safe_err = str(getattr(exc, "message", None) or "Resume parsing failed temporarily. You can retry without re-uploading.")
+        failure_code = _classify_safe_failure_code(exc)
         with _RESUME_JOBS_LOCK:
             job = _RESUME_JOBS.get(job_id)
             if job:
@@ -995,12 +1041,66 @@ def _run_resume_job(job_id: str, raw_text: str, user_id: Any, org_id: Any, chat_
                 job["stage"] = terminal_status
                 job["progress"] = 100
                 job["error"] = safe_err
+                job["failure_code"] = failure_code
                 job["retryable"] = retryable
                 job["status_code"] = int(getattr(exc, "status_code", 503))
                 job["fallback_available"] = True
                 job["deterministic_fallback"] = fb["structured_data"]
                 job["latency_ms"] = round((time.monotonic() - started) * 1000.0, 1)
                 job["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+
+def accept_resume_job_fallback(job_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Explicitly materializes an interview session from a failed job's deterministic fallback extraction
+    when the candidate chooses to continue with their uploaded resume despite AI parsing unavailability.
+    """
+    with _RESUME_JOBS_LOCK:
+        _prune_expired_jobs_locked()
+        job = _RESUME_JOBS.get(job_id)
+        payload = _RESUME_JOB_PAYLOADS.get(job_id)
+        if not job or not payload:
+            return None
+        if job.get("status") == "completed" and job.get("session_id"):
+            return dict(job)
+        raw_text = payload["raw_text"]
+        user_id = payload["user_id"]
+        org_id = payload["org_id"]
+        create_session = bool(payload.get("create_session", True))
+
+    fb = deterministic_parse_resume(raw_text)
+    structured = _validate_parsed_resume(fb["structured_data"])
+
+    session_id = None
+    display_name = None
+    if create_session:
+        session_id, display_name = _create_session_from_resume_data(
+            raw_text=raw_text,
+            structured=structured,
+            ats_score=fb.get("ats_score"),
+            user_id=user_id,
+            org_id=org_id,
+            model_used="deterministic_fallback",
+        )
+
+    with _RESUME_JOBS_LOCK:
+        job = _RESUME_JOBS.get(job_id)
+        if not job:
+            return None
+        job["status"] = "completed"
+        job["stage"] = "completed"
+        job["progress"] = 100
+        job["session_id"] = session_id
+        job["display_name"] = display_name
+        job["ats_score"] = fb.get("ats_score")
+        job["structured_data"] = structured
+        job["missing_info"] = fb.get("missing_info", [])
+        job["model_used"] = "deterministic_fallback"
+        job["is_partial"] = True
+        job["used_fallback"] = True
+        job["error"] = None
+        job["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return dict(job)
 
 
 def _prune_expired_jobs_locked() -> None:

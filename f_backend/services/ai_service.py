@@ -58,7 +58,22 @@ def is_test_gemini_key(api_key: str) -> bool:
 
 def is_model_not_found_error(err: Exception) -> bool:
     s = str(err).lower()
-    return any(tok in s for tok in ("404", "not_found", "is not found", "no longer available", "not supported for generatecontent"))
+    return any(
+        tok in s
+        for tok in (
+            "404",
+            "not_found",
+            "is not found",
+            "no longer available",
+            "not supported for generatecontent",
+            "unexpected model",
+            "invalid model",
+            "unknown model",
+            "model not found",
+            "not found for api version",
+            "does not exist",
+        )
+    )
 
 
 def is_permanent_gemini_error(err: Exception) -> bool:

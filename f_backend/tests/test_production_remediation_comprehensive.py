@@ -647,6 +647,63 @@ class TestProductionRemediationComprehensive(unittest.TestCase):
             mig011_sql = mf.read()
         self.assertIn("interview_turns ADD COLUMN IF NOT EXISTS skill_id TEXT", mig011_sql)
 
+    def test_13_model_name_rejection_rotates_and_explicit_fallback_session(self):
+        from services.ai_service import is_model_not_found_error, is_permanent_gemini_error
+        from services.resume_service import clear_resume_jobs_for_tests, create_resume_parse_job
+
+        # Model-ID 400 / INVALID_ARGUMENT errors must rotate to fallback models, not fast-fail as permanent
+        model_400 = RuntimeError("400 INVALID_ARGUMENT: Invalid model name gemini-3.8-flash")
+        self.assertTrue(is_model_not_found_error(model_400))
+        self.assertFalse(is_permanent_gemini_error(model_400))
+
+        clear_resume_jobs_for_tests()
+        perm_model = MagicMock()
+        perm_model.model = "gemini-3.8-flash"
+        perm_model.invoke.side_effect = RuntimeError("403 PERMISSION_DENIED: API key lacks access")
+
+        perm_job = create_resume_parse_job(
+            f"Anushka Sharma\nPython Flask Docker PostgreSQL\nDRDO Intern {uuid.uuid4().hex}",
+            perm_model,
+            user_id=self.user_uuid,
+            org_id="org_remed",
+            create_session=True,
+            run_async=False,
+        )
+        self.assertEqual(perm_job["status"], "permanently_failed")
+        self.assertFalse(perm_job["retryable"])
+        self.assertTrue(perm_job["fallback_available"])
+        self.assertEqual(perm_job["failure_code"], "configuration_rejected")
+
+        # Foreign user and cross-org admin must get 403 on explicit fallback session creation
+        other_user_tok = _make_jwt(str(uuid.uuid4()), "other@prepfly.test", "Student", org_id="org_remed")
+        other_org_admin_tok = _make_jwt(str(uuid.uuid4()), "admin@other.test", "ADMIN", org_id="org_other")
+        self.assertEqual(
+            self.client.post(
+                f"/api/resume/jobs/{perm_job['job_id']}/fallback",
+                headers={"Authorization": f"Bearer {other_user_tok}"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/resume/jobs/{perm_job['job_id']}/fallback",
+                headers={"Authorization": f"Bearer {other_org_admin_tok}"},
+            ).status_code,
+            403,
+        )
+
+        # Owner can explicitly start interview session using extracted deterministic fallback
+        fb_resp = self.client.post(
+            f"/api/resume/jobs/{perm_job['job_id']}/fallback",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        self.assertEqual(fb_resp.status_code, 200, fb_resp.get_data(as_text=True))
+        fb_data = fb_resp.get_json()
+        self.assertEqual(fb_data["status"], "completed")
+        self.assertTrue(fb_data["used_fallback"])
+        self.assertEqual(fb_data["model_used"], "deterministic_fallback")
+        self.assertTrue(fb_data.get("session_id"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2255,6 +2255,39 @@ def retry_resume_job_route(job_id):
     }), 202
 
 
+@app.route("/api/resume/jobs/<job_id>/fallback", methods=["POST"])
+@app.route("/resume/jobs/<job_id>/fallback", methods=["POST"])
+@limiter.limit("10 per minute")
+def accept_resume_job_fallback_route(job_id):
+    """Explicitly continues with deterministic extracted resume data when AI parsing is unavailable."""
+    from services.resume_service import accept_resume_job_fallback, get_resume_parse_job
+
+    job = get_resume_parse_job(job_id)
+    if not job:
+        return jsonify({"error": "Resume parsing job not found"}), 404
+
+    auth_err = _authorize_resume_job_access(job)
+    if auth_err is not None:
+        return auth_err
+
+    user_payload = _get_optional_user()
+    if user_payload:
+        org_id = user_payload.get("organization_id")
+        if org_id and block_if_expired(org_id) and user_payload.get("role") not in ("ADMIN", "SUPER_ADMIN"):
+            return jsonify({
+                "error": "Subscription Expired",
+                "message": "Your organization's trial or subscription has expired.",
+                "is_blocked": True,
+                "subscription_status": "EXPIRED",
+            }), 403
+
+    completed_job = accept_resume_job_fallback(job_id)
+    if not completed_job or not completed_job.get("session_id"):
+        return jsonify({"error": "Resume parsing fallback payload is no longer available. Please re-upload."}), 410
+
+    return jsonify(completed_job), 200
+
+
 @app.route("/upload", methods=["POST"])
 @limiter.limit("10 per minute")
 def upload_resume():

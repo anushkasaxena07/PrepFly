@@ -129,6 +129,8 @@ export async function executeResumeUploadOrRetry({
       jobId: data.job_id || existingJobId || null,
       jobToken: activeJobToken,
       retryable: data.retryable !== false,
+      fallbackAvailable: Boolean(data.fallback_available),
+      failureCode: data.failure_code || null,
       step: data.step || "resume_parse",
       error: sanitizeUserFacingError(data.message || data.error),
     };
@@ -184,6 +186,8 @@ export async function executeResumeUploadOrRetry({
           jobId,
           jobToken: activeJobToken,
           retryable: pollData.retryable !== false && pollData.status !== "permanently_failed",
+          fallbackAvailable: Boolean(pollData.fallback_available),
+          failureCode: pollData.failure_code || null,
           step: "resume_parse",
           error: sanitizeUserFacingError(pollData.error || pollData.message),
         };
@@ -204,6 +208,38 @@ export async function executeResumeUploadOrRetry({
     ok: true,
     jobId: data.job_id || null,
     jobToken: activeJobToken,
+    sessionId: data.session_id,
+    atsScore: data.ats_score,
+    data,
+  };
+}
+
+/**
+ * Continues an interview using deterministic text extraction when AI resume parsing
+ * is rejected or unavailable.
+ */
+export async function useResumeFallbackSession({ jobId, jobToken = null, requestFn }) {
+  if (!jobId) {
+    return { ok: false, error: "Missing resume job identifier." };
+  }
+  const headers = jobToken ? { "X-Job-Token": jobToken } : {};
+  const res = await requestFn(`/api/resume/jobs/${jobId}/fallback`, { method: "POST", headers });
+  const txt = await res.text();
+  let data = {};
+  try {
+    data = txt ? JSON.parse(txt) : {};
+  } catch {
+    data = {};
+  }
+  if (!res.ok || !data.session_id) {
+    return {
+      ok: false,
+      error: sanitizeUserFacingError(data.error || data.message, "Could not continue with extracted resume. Please try without resume."),
+    };
+  }
+  return {
+    ok: true,
+    jobId,
     sessionId: data.session_id,
     atsScore: data.ats_score,
     data,
