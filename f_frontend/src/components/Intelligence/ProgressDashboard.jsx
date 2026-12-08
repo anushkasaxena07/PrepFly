@@ -141,8 +141,9 @@ export default function ProgressDashboard({ onNavigateTab }) {
   const pillars = readinessProvenance?.pillars || {};
   const evidenceHistory = readinessProvenance?.evidence_history || [];
 
-  const overallReadinessScore = specRead?.overall_readiness !== undefined && specRead?.overall_readiness !== null
-    ? Math.round(Number(specRead.overall_readiness))
+  const rawSpecScore = specRead?.projected_readiness ?? specRead?.overall_readiness;
+  const overallReadinessScore = rawSpecScore !== undefined && rawSpecScore !== null
+    ? Math.round(Number(rawSpecScore))
     : (provReadiness?.overall_score ?? (dashboard?.overall_readiness !== undefined ? Math.round(dashboard.overall_readiness) : null));
   const verifiedScore = specRead?.verified_score !== undefined && specRead?.verified_score !== null
     ? Math.round(Number(specRead.verified_score))
@@ -152,7 +153,9 @@ export default function ProgressDashboard({ onNavigateTab }) {
     : (provReadiness?.readiness_status || (overallReadinessScore && overallReadinessScore >= 75 ? "ESTABLISHED" : "PROVISIONAL"));
   const formulaExplanation = "Readiness = 0.5 × VerifiedScore + 0.3 × Coverage + 0.2 × Confidence (calculated strictly by deterministic scoring engine).";
   const unassessedMandatory = provReadiness?.unassessed_mandatory_skills || [];
-  const coverageRatio = specRead?.coverage_pct ? (specRead.coverage_pct / 100) : (provReadiness?.coverage_ratio || 0.5);
+  const coverageRatio = specRead?.weighted_coverage !== undefined && specRead?.weighted_coverage !== null
+    ? Number(specRead.weighted_coverage)
+    : (specRead?.coverage_pct ? (specRead.coverage_pct / 100) : (provReadiness?.coverage_ratio || 0.5));
 
   const metrics = dashboard?.study_metrics || {};
   const baseline = dashboard?.baseline_comparison || {};

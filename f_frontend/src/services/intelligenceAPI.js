@@ -84,13 +84,20 @@ export const intelligenceAPI = {
     return handleResponse(res);
   },
 
-  async getCanonicalReadiness(targetRole = "AI/ML Engineer") {
-    const roleParam = encodeURIComponent(targetRole);
-    const res = await fetch(`${BACKEND_URL}/api/readiness?role=${roleParam}`, {
+  async getReadiness(targetRole) {
+    const roleQuery =
+      targetRole && typeof targetRole === "string" && targetRole.trim()
+        ? `?role=${encodeURIComponent(targetRole.trim())}`
+        : "";
+    const res = await fetch(`${BACKEND_URL}/api/readiness${roleQuery}`, {
       method: "GET",
       headers: getAuthHeaders()
     });
     return handleResponse(res);
+  },
+
+  async getCanonicalReadiness(targetRole = "AI/ML Engineer") {
+    return intelligenceAPI.getReadiness(targetRole || "AI/ML Engineer");
   },
 
   async getCanonicalSkillsMap(targetRole = "AI/ML Engineer") {

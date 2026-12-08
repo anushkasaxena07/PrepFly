@@ -62,7 +62,7 @@ export default function RoadmapTab({ onNavigateTab }) {
         const readRes = await intelligenceAPI.getReadiness(userProf?.target_role);
         if (readRes && readRes.readiness) {
           setUnifiedReadiness(readRes);
-          const rScore = readRes.readiness.overall_readiness;
+          const rScore = readRes.readiness.projected_readiness ?? readRes.readiness.overall_readiness;
           if (rScore !== null && rScore !== undefined && !isNaN(Number(rScore))) {
             setReadinessScore(Math.round(Number(rScore)));
           } else {

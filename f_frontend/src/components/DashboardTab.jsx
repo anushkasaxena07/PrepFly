@@ -50,7 +50,7 @@ export default function DashboardTab({ setActiveTab, user = {}, history = [], us
         : "0.0");
 
   // 3. Interview readiness (Single source of truth from /api/readiness)
-  const specReadiness = unifiedReadiness?.overall_readiness;
+  const specReadiness = unifiedReadiness?.projected_readiness ?? unifiedReadiness?.overall_readiness;
   const isReadinessProvisional = unifiedReadiness?.is_provisional;
   const displayReadiness = specReadiness !== null && specReadiness !== undefined
     ? Math.round(Number(specReadiness))
