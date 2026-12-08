@@ -704,6 +704,93 @@ class TestProductionRemediationComprehensive(unittest.TestCase):
         self.assertEqual(fb_data["model_used"], "deterministic_fallback")
         self.assertTrue(fb_data.get("session_id"))
 
+    def test_14_coding_problems_autoseed_room_create_and_sheet_upload_normalization(self):
+        import json
+
+        # 1. Empty coding_problems table must auto-seed on GET /coding/problems & POST /coding/room/create
+        supabase.table("coding_problems").delete().neq("problem_id", "__none__").execute()
+        probs_resp = self.client.get("/api/coding/problems")
+        self.assertEqual(probs_resp.status_code, 200, probs_resp.get_data(as_text=True))
+        probs = probs_resp.get_json().get("problems", [])
+        self.assertGreaterEqual(len(probs), 3)
+        self.assertTrue(any(p.get("problem_id") == "two-sum" for p in probs))
+
+        # Verify room create works even starting from an empty table
+        supabase.table("coding_problems").delete().neq("problem_id", "__none__").execute()
+        room_resp = self.client.post(
+            "/coding/room/create",
+            headers={"Authorization": f"Bearer {self.token}"},
+            json={"user_name": "Interviewer"},
+        )
+        self.assertEqual(room_resp.status_code, 200, room_resp.get_data(as_text=True))
+        room_data = room_resp.get_json()
+        self.assertTrue(room_data.get("room_id"))
+        self.assertTrue(room_data.get("problem", {}).get("problem_id"))
+
+        # 2. Upload sheet normalizes Gemini output (strips extra keys, serializes TEXT JSON, strips NULs)
+        fake_llm = MagicMock()
+        fake_msg = MagicMock()
+        fake_msg.content = json.dumps({
+            "problems": [
+                {
+                    "problem_id": "Binary Search Helper!",
+                    "title": "Binary\x00 Search",
+                    "description": "Find target\x00 in sorted array.",
+                    "constraints": ["1 <= n <= 10^4"],
+                    "examples": [{"input": "[1,2,3], 2", "output": "1"}],
+                    "difficulty": "Easy",
+                    "category": "Searching",
+                    "starter_code": {"python": "def search(nums, target):\n    pass"},
+                    "test_cases": [{"input": "[1,2,3]\n2", "expected_output": "1", "is_hidden": False}],
+                    "unexpected_extra_column": "would crash PostgREST PGRST204",
+                }
+            ]
+        })
+        fake_llm.invoke.return_value = fake_msg
+
+        orig_cm = app_module.chat_model
+        app_module.chat_model = fake_llm
+        try:
+            up_resp = self.client.post(
+                "/coding/upload-sheet",
+                headers={"Authorization": f"Bearer {self.token}"},
+                data={
+                    "sheet": (io.BytesIO(b"Binary Search problem\x00 statement"), "dsa_sheet.txt"),
+                    "user_id": self.user_uuid,
+                },
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(up_resp.status_code, 200, up_resp.get_data(as_text=True))
+            up_data = up_resp.get_json()
+            self.assertEqual(len(up_data.get("problems", [])), 1)
+            prob = up_data["problems"][0]
+            self.assertNotIn("unexpected_extra_column", prob)
+            self.assertNotIn("\x00", prob["title"])
+            norm_direct = app_module._normalize_coding_problem_record(
+                {"constraints": ["1 <= n"], "test_cases": [], "extra_col": "x"}
+            )
+            self.assertNotIn("extra_col", norm_direct)
+            self.assertIsInstance(norm_direct["constraints"], str)
+            self.assertIsInstance(norm_direct["test_cases"], str)
+
+            # 3. Heuristic fallback path when Gemini fails also returns 200 with valid problem fields
+            fake_llm.invoke.side_effect = RuntimeError("403 API_KEY_INVALID")
+            fb_up_resp = self.client.post(
+                "/api/coding/upload-sheet",
+                headers={"Authorization": f"Bearer {self.token}"},
+                data={
+                    "sheet": (io.BytesIO(b"Two Sum practice question"), "sheet2.txt"),
+                    "user_id": self.user_uuid,
+                },
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(fb_up_resp.status_code, 200, fb_up_resp.get_data(as_text=True))
+            fb_probs = fb_up_resp.get_json().get("problems", [])
+            self.assertGreaterEqual(len(fb_probs), 1)
+            self.assertIn("starter_code", fb_probs[0])
+        finally:
+            app_module.chat_model = orig_cm
+
 
 if __name__ == "__main__":
     unittest.main()

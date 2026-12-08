@@ -906,6 +906,7 @@ export default function CodingTab({ apiFetch, isLoggedIn, user = {} }) {
 
   // --- Coding Room and Sheet Upload States ---
   const [problems, setProblems] = useState([]);
+  const [problemsLoaded, setProblemsLoaded] = useState(false);
   const [currentProblem, setCurrentProblem] = useState(null);
 
   const [roomId, setRoomId] = useState("");
@@ -1004,6 +1005,8 @@ export default function CodingTab({ apiFetch, isLoggedIn, user = {} }) {
       }
     } catch (e) {
       console.error("Error fetching problems:", e);
+    } finally {
+      setProblemsLoaded(true);
     }
   };
 
@@ -1172,6 +1175,7 @@ export default function CodingTab({ apiFetch, isLoggedIn, user = {} }) {
 
   // 4. Room operations
   const createRoom = async () => {
+    setUploadError("");
     try {
       const myUserId = user?._id || user?.user_id || user?.id || localStorage.getItem("user_id") || "interviewer_user";
       const myUserName = user?.name || localStorage.getItem("user_name") || localStorage.getItem("user_email")?.split('@')[0] || "Interviewer";
@@ -1196,9 +1200,15 @@ export default function CodingTab({ apiFetch, isLoggedIn, user = {} }) {
         langRef.current = data.current_lang;
         setRoomParticipants(data.participants);
         setConsoleOut(`Joined Room ${data.room_id}. Editor synchronized!`);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        const msg = err.error || `Could not create room (HTTP ${res.status})`;
+        setUploadError(msg);
+        setConsoleOut(msg);
       }
     } catch (err) {
       console.error("Create room error:", err);
+      setUploadError("Network error while creating coding room.");
     }
   };
 
@@ -1475,7 +1485,11 @@ export default function CodingTab({ apiFetch, isLoggedIn, user = {} }) {
                   onChange={handleSheetUpload}
                 />
                 {isUploading && <span style={{ fontSize: "11px", color: "var(--cyan)" }}>Parsing...</span>}
-                {uploadError && <span style={{ fontSize: "11px", color: "var(--red)" }} title={uploadError}>⚠️ Error</span>}
+                {uploadError && (
+                  <span style={{ fontSize: "11px", color: "var(--red)", maxWidth: "240px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={uploadError}>
+                    ⚠️ {uploadError}
+                  </span>
+                )}
               </div>
             </div>
           ) : (
@@ -1572,7 +1586,9 @@ export default function CodingTab({ apiFetch, isLoggedIn, user = {} }) {
             </div>
 
             <div>
-              <div style={{ fontSize: "17px", fontWeight: 800, color: "#0f172a", marginBottom: "3px" }}>{currentProblem?.title || "Loading Problem..."}</div>
+              <div style={{ fontSize: "17px", fontWeight: 800, color: "#0f172a", marginBottom: "3px" }}>
+                {currentProblem?.title || (problemsLoaded ? "No coding problems available yet." : "Loading Problem...")}
+              </div>
               {currentProblem?.sheet_id && <div style={{ fontSize: "10px", color: "var(--purple)", fontWeight: 700 }}>CUSTOM SHEET ASSIGNED</div>}
             </div>
 

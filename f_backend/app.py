@@ -4986,25 +4986,28 @@ def coding_upload_sheet():
     if ext not in ("pdf", "docx", "doc", "csv", "xlsx", "txt", "md", "json"):
         return jsonify({"error": "Supported formats: PDF, DOCX, DOC, CSV, Excel, TXT, MD, JSON"}), 400
         
-    save_path = os.path.join(app.config["UPLOAD_FOLDER"], f"sheet_{uuid.uuid4()}_{filename}")
-    file.save(save_path)
-    
     try:
-        # 1. Extract text from uploaded document
-        raw_text = ""
-        if ext == "pdf":
-            raw_text = extract_text_from_pdf(save_path)
-        elif ext == "docx":
-            raw_text = extract_text_from_docx(save_path)
-        elif ext == "xlsx":
-            raw_text = extract_text_from_excel(save_path)
-        elif ext == "csv":
-            raw_text = extract_text_from_csv(save_path)
-        elif ext in ("doc", "txt", "md", "json"):
-            raw_text = extract_text_from_txt(save_path)
-            
-        if not raw_text.strip():
-            return jsonify({"error": f"Could not extract text from document {filename}"}), 400
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, f"sheet_{uuid.uuid4()}_{filename}")
+            file.save(save_path)
+
+            # 1. Extract text from uploaded document
+            raw_text = ""
+            if ext == "pdf":
+                raw_text = extract_text_from_pdf(save_path)
+            elif ext == "docx":
+                raw_text = extract_text_from_docx(save_path)
+            elif ext == "xlsx":
+                raw_text = extract_text_from_excel(save_path)
+            elif ext == "csv":
+                raw_text = extract_text_from_csv(save_path)
+            elif ext in ("doc", "txt", "md", "json"):
+                raw_text = extract_text_from_txt(save_path)
+            raw_text = (raw_text or "").replace("\x00", "")
+                
+            if not raw_text.strip():
+                return jsonify({"error": f"Could not extract text from document {filename}"}), 400
             
         # 2. Call Gemini to extract coding questions
         prompt = f"""You are an expert technical interviewer and computer science professor.
@@ -5036,37 +5039,55 @@ Return ONLY the raw JSON string, no markdown code block (like ```json), no pream
 
         problems_list = []
         try:
-            raw_res = chat_model.invoke([HumanMessage(content=prompt)]).content.strip()
+            llm_resp = chat_model.invoke([HumanMessage(content=prompt)]) if chat_model is not None else None
+            raw_content = getattr(llm_resp, "content", llm_resp) if llm_resp is not None else ""
+            if isinstance(raw_content, list):
+                raw_content = "".join(
+                    part.get("text", "") if isinstance(part, dict) else str(part)
+                    for part in raw_content
+                )
+            raw_res = str(raw_content or "").strip()
             parsed = parse_gemini_json(raw_res)
-            problems_list = parsed.get("problems", [])
+            if isinstance(parsed, dict):
+                problems_list = parsed.get("problems", [])
+            elif isinstance(parsed, list):
+                problems_list = parsed
+            else:
+                problems_list = []
         except Exception as gemini_err:
             print(f"[WARNING] Gemini question extraction failed: {gemini_err}. Invoking heuristic local extractor.")
             problems_list = extract_problems_heuristically(raw_text)
             
-        if not problems_list:
+        if not isinstance(problems_list, list) or not problems_list:
             problems_list = extract_problems_heuristically(raw_text)
             
-        # 3. Save sheet info and questions to DB
+        # 3. Save sheet info and normalized questions to DB
         sheet_id = f"sheet_{uuid.uuid4().hex[:12]}"
-        supabase.table("question_sheets").insert({
-            "sheet_id": sheet_id,
-            "uploader_id": user_id,
-            "filename": filename,
-            "created_at": datetime.utcnow().isoformat()
-        }).execute()
+        try:
+            supabase.table("question_sheets").insert({
+                "sheet_id": sheet_id,
+                "uploader_id": user_id,
+                "filename": filename,
+                "created_at": datetime.utcnow().isoformat()
+            }).execute()
+        except Exception as sheet_err:
+            print(f"[WARNING] question_sheets insert notice (continuing with problem persistence): {sheet_err}")
         
         inserted_problems = []
         for idx, p in enumerate(problems_list):
-            raw_pid = p.get("problem_id") or f"prob-{idx+1}"
-            p["problem_id"] = f"{raw_pid}_{uuid.uuid4().hex[:6]}"
-            p["sheet_id"] = sheet_id
-            p["created_at"] = datetime.utcnow().isoformat()
-            
-            ins_res = supabase.table("coding_problems").insert(p).execute()
-            if ins_res and ins_res.data:
+            if not isinstance(p, dict):
+                continue
+            normalized_prob = _normalize_coding_problem_record(
+                p,
+                fallback_index=idx + 1,
+                sheet_id=sheet_id,
+                unique_suffix=True,
+            )
+            ins_res = supabase.table("coding_problems").insert(normalized_prob).execute()
+            if ins_res and getattr(ins_res, "data", None):
                 inserted_problems.append(ins_res.data[0])
             else:
-                inserted_problems.append(p)
+                inserted_problems.append(normalized_prob)
                 
         return jsonify({
             "message": "Question sheet uploaded and parsed successfully",
@@ -5078,9 +5099,154 @@ Return ONLY the raw JSON string, no markdown code block (like ```json), no pream
     except Exception as e:
         print(f"Error uploading and parsing sheet: {e}")
         return jsonify({"error": f"Failed to upload or parse question sheet: {str(e)}"}), 500
-    finally:
-        if os.path.exists(save_path):
-            os.remove(save_path)
+
+
+_DEFAULT_CODING_PROBLEMS = [
+    {
+        "problem_id": "two-sum",
+        "title": "Two Sum",
+        "description": "Given an array of integers nums and an integer target, return indices of the two numbers such that they add up to target. You may assume that each input would have exactly one solution, and you may not use the same element twice. You can return the answer in any order.",
+        "constraints": [
+            "2 <= nums.length <= 10^4",
+            "-10^9 <= nums[i] <= 10^9",
+            "-10^9 <= target <= 10^9",
+            "Only one valid answer exists."
+        ],
+        "examples": [
+            {"input": "nums = [2,7,11,15], target = 9", "output": "[0,1]", "explanation": "Because nums[0] + nums[1] == 9, we return [0, 1]."},
+            {"input": "nums = [3,2,4], target = 6", "output": "[1,2]"}
+        ],
+        "difficulty": "Easy",
+        "category": "Arrays",
+        "starter_code": {
+            "python": "def twoSum(nums, target):\n    # Write your code here\n    pass\n",
+            "javascript": "function twoSum(nums, target) {\n    // Write your code here\n    \n}\n",
+            "cpp": "#include <vector>\nusing namespace std;\n\nclass Solution {\npublic:\n    vector<int> twoSum(vector<int>& nums, int target) {\n        return {};\n    }\n};",
+            "java": "import java.util.*;\n\nclass Solution {\n    public int[] twoSum(int[] nums, int target) {\n        return new int[]{};\n    }\n}"
+        },
+        "test_cases": [
+            {"input": "[2, 7, 11, 15]\n9", "expected_output": "[0, 1]", "is_hidden": False},
+            {"input": "[3, 2, 4]\n6", "expected_output": "[1, 2]", "is_hidden": False},
+            {"input": "[3, 3]\n6", "expected_output": "[0, 1]", "is_hidden": True}
+        ],
+    },
+    {
+        "problem_id": "reverse-string",
+        "title": "Reverse String",
+        "description": "Write a function that reverses a string. The input string is given as an array of characters s. You must do this by modifying the input array in-place with O(1) extra memory.",
+        "constraints": [
+            "1 <= s.length <= 10^5",
+            "s[i] is a printable ascii character."
+        ],
+        "examples": [
+            {"input": "s = [\"h\",\"e\",\"l\",\"l\",\"o\"]", "output": "[\"o\",\"l\",\"l\",\"e\",\"h\"]"},
+            {"input": "s = [\"H\",\"a\",\"n\",\"n\",\"a\",\"h\"]", "output": "[\"h\",\"a\",\"n\",\"n\",\"a\",\"H\"]"}
+        ],
+        "difficulty": "Easy",
+        "category": "Strings",
+        "starter_code": {
+            "python": "def reverseString(s):\n    # Write your code here\n    # Modify s in-place, do not return anything\n    pass\n",
+            "javascript": "function reverseString(s) {\n    // Modify s in-place, do not return anything\n    \n}\n",
+            "cpp": "#include <vector>\nusing namespace std;\n\nclass Solution {\npublic:\n    void reverseString(vector<char>& s) {\n        \n    }\n};",
+            "java": "class Solution {\n    public void reverseString(char[] s) {\n        \n    }\n}"
+        },
+        "test_cases": [
+            {"input": "[\"h\",\"e\",\"l\",\"l\",\"o\"]", "expected_output": "[\"o\",\"l\",\"l\",\"e\",\"h\"]", "is_hidden": False},
+            {"input": "[\"H\",\"a\",\"n\",\"n\",\"a\",\"h\"]", "expected_output": "[\"h\",\"a\",\"n\",\"n\",\"a\",\"H\"]", "is_hidden": False},
+            {"input": "[\"a\"]", "expected_output": "[\"a\"]", "is_hidden": True}
+        ],
+    },
+    {
+        "problem_id": "valid-parentheses",
+        "title": "Valid Parentheses",
+        "description": "Given a string s containing just the characters '(', ')', '{', '}', '[' and ']', determine if the input string is valid. An input string is valid if open brackets are closed by the same type of brackets and open brackets are closed in the correct order.",
+        "constraints": [
+            "1 <= s.length <= 10^4",
+            "s consists of parentheses only '()[]{}'."
+        ],
+        "examples": [
+            {"input": "s = \"()\"", "output": "true"},
+            {"input": "s = \"()[]{}\"", "output": "true"},
+            {"input": "s = \"(]\"", "output": "false"}
+        ],
+        "difficulty": "Easy",
+        "category": "Stack",
+        "starter_code": {
+            "python": "def isValid(s):\n    # Write your code here\n    pass\n",
+            "javascript": "function isValid(s) {\n    // Write your code here\n    return false;\n}\n",
+            "cpp": "#include <string>\nusing namespace std;\n\nclass Solution {\npublic:\n    bool isValid(string s) {\n        return false;\n    }\n};",
+            "java": "class Solution {\n    public boolean isValid(String s) {\n        return false;\n    }\n}"
+        },
+        "test_cases": [
+            {"input": "\"()\"", "expected_output": "true", "is_hidden": False},
+            {"input": "\"(]\"", "expected_output": "false", "is_hidden": False},
+            {"input": "\"([)]\"", "expected_output": "false", "is_hidden": True},
+            {"input": "\"{[]}\"", "expected_output": "true", "is_hidden": True}
+        ],
+    },
+]
+
+
+def _normalize_coding_problem_record(raw_problem, fallback_index=1, sheet_id=None, unique_suffix=False):
+    """Normalizes a coding problem payload to the 11 TEXT/VARCHAR columns of `coding_problems`."""
+    p = raw_problem if isinstance(raw_problem, dict) else {}
+    raw_pid = str(p.get("problem_id") or f"prob-{fallback_index}").replace("\x00", "").strip().lower()
+    slug = re.sub(r"[^a-z0-9-]+", "-", raw_pid).strip("-") or f"prob-{fallback_index}"
+    slug = slug[:64]
+    problem_id = f"{slug}_{uuid.uuid4().hex[:6]}" if unique_suffix else slug
+
+    def _to_json_text(val, default_obj):
+        if isinstance(val, str):
+            cleaned = val.replace("\x00", "").strip()
+            return cleaned or json.dumps(default_obj)
+        try:
+            return json.dumps(val if val is not None else default_obj).replace("\x00", "")
+        except Exception:
+            return json.dumps(default_obj)
+
+    title = str(p.get("title") or f"Coding Problem {fallback_index}").replace("\x00", "").strip()[:240]
+    description = str(p.get("description") or title).replace("\x00", "")
+    difficulty = str(p.get("difficulty") or "Medium").replace("\x00", "").strip()[:32]
+    category = str(p.get("category") or "Algorithms").replace("\x00", "").strip()[:120]
+
+    default_starter = {
+        "python": "def solve(*args):\n    # Write your code here\n    pass\n",
+        "javascript": "function solve(...args) {\n    // Write your code here\n}\n",
+    }
+    default_cases = [
+        {"input": "1\n2", "expected_output": "3", "is_hidden": False}
+    ]
+    return {
+        "problem_id": problem_id,
+        "title": title,
+        "description": description,
+        "constraints": _to_json_text(p.get("constraints"), []),
+        "examples": _to_json_text(p.get("examples"), []),
+        "difficulty": difficulty,
+        "category": category,
+        "starter_code": _to_json_text(p.get("starter_code"), default_starter),
+        "test_cases": _to_json_text(p.get("test_cases"), default_cases),
+        "sheet_id": sheet_id if sheet_id is not None else p.get("sheet_id"),
+        "created_at": str(p.get("created_at") or datetime.utcnow().isoformat()),
+    }
+
+
+def _ensure_default_coding_problems_seeded():
+    """Seeds standard default coding problems into `coding_problems` if the live bank is empty."""
+    seeded = []
+    for idx, template in enumerate(_DEFAULT_CODING_PROBLEMS):
+        row = _normalize_coding_problem_record(template, fallback_index=idx + 1, sheet_id=None, unique_suffix=False)
+        try:
+            existing = supabase.table("coding_problems").select("problem_id").eq("problem_id", row["problem_id"]).execute()
+            if not (existing and existing.data):
+                ins_res = supabase.table("coding_problems").insert(row).execute()
+                seeded.append(ins_res.data[0] if (ins_res and getattr(ins_res, "data", None)) else row)
+            else:
+                seeded.append(row)
+        except Exception as seed_err:
+            print(f"[WARNING] Default coding problem seed notice ({row['problem_id']}): {seed_err}")
+            seeded.append(row)
+    return seeded
 
 
 @app.route("/api/coding/problems", methods=["GET"])
@@ -5090,10 +5256,18 @@ def get_coding_problems():
     try:
         if sheet_id:
             res = supabase.table("coding_problems").select("*").eq("sheet_id", sheet_id).execute()
+            problems = res.data or []
         else:
             res = supabase.table("coding_problems").select("*").execute()
+            problems = res.data or []
+            if not problems:
+                _ensure_default_coding_problems_seeded()
+                res2 = supabase.table("coding_problems").select("*").execute()
+                problems = (res2.data or []) if (res2 and getattr(res2, "data", None)) else [
+                    _normalize_coding_problem_record(p, fallback_index=i + 1)
+                    for i, p in enumerate(_DEFAULT_CODING_PROBLEMS)
+                ]
             
-        problems = res.data or []
         return jsonify({"problems": problems}), 200
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -5135,11 +5309,14 @@ def coding_room_create():
                 
         if not selected_problem:
             res = supabase.table("coding_problems").select("*").execute()
-            standard_problems = [p for p in (res.data or []) if not p.get("sheet_id")]
+            all_problems = res.data or []
+            if not all_problems:
+                all_problems = _ensure_default_coding_problems_seeded()
+            standard_problems = [p for p in all_problems if not p.get("sheet_id")]
             if standard_problems:
                 selected_problem = random.choice(standard_problems)
-            elif res.data:
-                selected_problem = random.choice(res.data)
+            elif all_problems:
+                selected_problem = random.choice(all_problems)
                 
         if not selected_problem:
             return jsonify({"error": "No coding problems found in question bank."}), 404
@@ -5177,8 +5354,8 @@ def coding_room_create():
                 "created_by": user_id,
                 "current_code": starter_code,
                 "current_lang": "python",
-                "participants": participants,
-                "assigned_problems": [selected_problem["problem_id"]],
+                "participants": json.dumps(participants),
+                "assigned_problems": json.dumps([selected_problem["problem_id"]]),
                 "created_at": datetime.utcnow().isoformat()
             }).execute()
         except Exception as e_ins:
@@ -5261,7 +5438,7 @@ def coding_room_join():
 
         try:
             supabase.table("coding_rooms").update({
-                "participants": participants
+                "participants": json.dumps(participants)
             }).eq("room_id", room_id).execute()
         except Exception:
             pass
@@ -5367,7 +5544,7 @@ def coding_room_sync():
             supabase.table("coding_rooms").update({
                 "current_code": room["current_code"],
                 "current_lang": room["current_lang"],
-                "participants": room["participants"]
+                "participants": json.dumps(room["participants"])
             }).eq("room_id", room_id).execute()
         except Exception as e_db:
             pass
@@ -5427,7 +5604,7 @@ def coding_room_assign_question():
             "problem_id": problem_id,
             "current_code": starter_code,
             "current_lang": "python",
-            "assigned_problems": assigned_problems
+            "assigned_problems": json.dumps(assigned_problems)
         }).eq("room_id", room_id).execute()
         
         return jsonify({
