@@ -174,6 +174,45 @@ class TestSuperAdminUserVisibilityAndQBank(unittest.TestCase):
         del_resp = self.client.delete(f"/api/superadmin/qbank/{q['id']}")
         self.assertEqual(del_resp.status_code, 200)
 
+    @patch("app.verify_super_admin", return_value=True)
+    def test_superadmin_students_real_sqlite_schema_does_not_500(self, mock_auth):
+        """Regression test against real SQLiteSupabaseMock (catches invalid column names like users.roll_number)."""
+        from local_supabase import SQLiteSupabaseMock
+        import uuid
+        import jwt
+        from app import _get_jwt_secret
+
+        real_db = SQLiteSupabaseMock(db_path=":memory:")
+        app_module.supabase = real_db
+        uid = f"real_std_{uuid.uuid4().hex[:8]}"
+        real_db.table("users").insert({
+            "id": uid,
+            "email": f"{uid}@example.com",
+            "name": "Real Schema Student",
+            "role": "candidate",
+            "phone": "9999999999"
+        }).execute()
+
+        sa_token = jwt.encode({
+            "sub": "superadmin_test",
+            "email": "saxenaanushka9645@gmail.com",
+            "role": "SUPER_ADMIN"
+        }, _get_jwt_secret(), algorithm="HS256")
+        headers = {"Authorization": f"Bearer {sa_token}"}
+
+        resp = self.client.get("/api/superadmin/students", headers=headers)
+        self.assertEqual(resp.status_code, 200)
+        students = resp.get_json()
+        self.assertIsInstance(students, list)
+        match = next((s for s in students if s["id"] == uid), None)
+        self.assertIsNotNone(match)
+        self.assertEqual(match["organization_name"], "Direct / B2C Learner")
+
+        stats_resp = self.client.get("/api/superadmin/candidates-stats", headers=headers)
+        self.assertEqual(stats_resp.status_code, 200)
+        stats = stats_resp.get_json()
+        self.assertGreaterEqual(stats["total_students"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

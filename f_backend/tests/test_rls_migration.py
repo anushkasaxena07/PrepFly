@@ -161,11 +161,11 @@ class TestRLSMigrationAndLockdown(unittest.TestCase):
 
         # Check superadmin_candidates_summary and superadmin_get_students
         self.assertTrue(
-            'table("users").select("id, email, subscription, plan, created_at").execute' in app_code,
+            'table("users").select("id, email, created_at").execute' in app_code,
             "app.py must use explicit column selection for users table in superadmin candidates summary."
         )
         self.assertTrue(
-            'table("users").select("id, name, email, phone, roll_number, organization_id, department, subscription, role, created_at").execute' in app_code,
+            'table("users").select("id, name, email, phone, organization_id, role, created_at").execute' in app_code,
             "app.py must use explicit column selection for users table in superadmin students list."
         )
 

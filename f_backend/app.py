@@ -5757,10 +5757,20 @@ def webrtc_get_signals():
 @require_super_admin
 def superadmin_candidates_summary():
     try:
-        users_res = supabase.table("users").select("id, email, subscription, plan, created_at").execute()
+        users_res = supabase.table("users").select("id, email, created_at").execute()
         all_users = users_res.data or []
     except Exception:
         all_users = []
+
+    sub_by_user = {}
+    try:
+        sub_res = supabase.table("subscription").select("user_id, status").execute()
+        for sr in (sub_res.data or []):
+            suid = sr.get("user_id")
+            if suid:
+                sub_by_user[suid] = sr.get("status") or "FREE"
+    except Exception:
+        pass
 
     try:
         sessions_res = supabase.table("sessions").select("*").execute()
@@ -5795,7 +5805,7 @@ def superadmin_candidates_summary():
         if str(created_at).startswith(today_str):
             new_today += 1
         
-        sub = str(u.get("subscription") or u.get("plan") or "FREE").upper()
+        sub = str(u.get("subscription") or u.get("plan") or sub_by_user.get(u.get("id")) or "FREE").upper()
         if "PREMIUM" in sub or "PRO" in sub or "PAID" in sub:
             premium_students += 1
         elif "TRIAL" in sub:
@@ -9898,10 +9908,43 @@ def superadmin_get_students():
         org_map = {o.get("id"): o.get("name") for o in (orgs_res.data if orgs_res and orgs_res.data else [])}
 
         # --- 2. Load ALL real users (candidates only, not admins) ---
-        users_res = supabase.table("users").select("id, name, email, phone, roll_number, organization_id, department, subscription, role, created_at").execute()
+        # Select only columns guaranteed to exist on public.users (never select password or students-only columns).
+        try:
+            users_res = supabase.table("users").select("id, name, email, phone, organization_id, role, created_at").execute()
+        except Exception:
+            users_res = supabase.table("users").select("id, name, email, role, created_at").execute()
         all_users = users_res.data if users_res and users_res.data else []
         admin_roles = {"admin", "super_admin", "superadmin", "org_admin", "recruiter"}
         candidates = [u for u in all_users if str(u.get("role") or "").strip().lower() not in admin_roles]
+
+        # Enrich roll_number / department / org affiliation from org_memberships & students
+        membership_map = {}
+        try:
+            m_res = supabase.table("org_memberships").select("user_id, organization_id, roll_number, department, status").execute()
+            for m in (m_res.data if m_res and m_res.data else []):
+                if str(m.get("status") or "active").lower() == "active" and m.get("user_id"):
+                    membership_map[m["user_id"]] = m
+        except Exception:
+            pass
+
+        student_meta_by_email = {}
+        try:
+            st_res = supabase.table("students").select("email, organization_id, roll_number, department, subscription").execute()
+            for st in (st_res.data if st_res and st_res.data else []):
+                em = str(st.get("email") or "").strip().lower()
+                if em:
+                    student_meta_by_email[em] = st
+        except Exception:
+            pass
+
+        sub_status_map = {}
+        try:
+            sub_res = supabase.table("subscription").select("user_id, status").execute()
+            for sr in (sub_res.data if sub_res and sub_res.data else []):
+                if sr.get("user_id"):
+                    sub_status_map[sr["user_id"]] = sr.get("status")
+        except Exception:
+            pass
 
         # --- 3. Load sessions to compute per-user interview counts and last_active ---
         sessions_res = supabase.table("sessions").select(
@@ -10003,10 +10046,14 @@ def superadmin_get_students():
             else:
                 last_active_str = "Never"
 
-            org_id = u.get("organization_id")
+            mem = membership_map.get(uid, {})
+            st_meta = student_meta_by_email.get(str(u.get("email") or "").strip().lower(), {})
+            org_id = u.get("organization_id") or mem.get("organization_id") or st_meta.get("organization_id")
             display_org = org_map.get(org_id) if org_id else "Direct / B2C Learner"
-            sub = str(u.get("subscription", "")).upper() if u.get("subscription") else "FREE"
-            if sub not in ("PREMIUM", "FREE", "TRIAL"): sub = "FREE"
+            raw_sub = u.get("subscription") or st_meta.get("subscription") or sub_status_map.get(uid) or "FREE"
+            sub = str(raw_sub).upper()
+            if sub not in ("PREMIUM", "FREE", "TRIAL"):
+                sub = "FREE"
 
             resume_rec = resume_map.get(uid)
             resume_score = round(float(resume_rec["score"]), 1) if (resume_rec and resume_rec.get("score") is not None) else None
@@ -10020,11 +10067,11 @@ def superadmin_get_students():
                 "name": u.get("name") or "Unnamed User",
                 "email": u.get("email") or "",
                 "phone": u.get("phone") or "",
-                "roll_number": u.get("roll_number") or "",
+                "roll_number": u.get("roll_number") or mem.get("roll_number") or st_meta.get("roll_number") or "",
                 "organization_id": org_id,
                 "organization_name": display_org,
                 "college": display_org,
-                "department": u.get("department") or "",
+                "department": u.get("department") or mem.get("department") or st_meta.get("department") or "",
                 "year": "",
                 "cgpa": "",
                 "subscription": sub,
