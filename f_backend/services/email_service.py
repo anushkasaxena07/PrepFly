@@ -19,6 +19,7 @@ import ssl
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Any, Dict, List, Optional, Tuple
@@ -27,7 +28,9 @@ logger = logging.getLogger("prepfly.email")
 
 _EMAIL_QUEUE: queue.Queue = queue.Queue(maxsize=200)
 _WORKER_LOCK = threading.Lock()
+_WORKER_EXEC_LOCK = threading.Lock()
 _WORKER_STARTED = False
+_WORKER_SUSPENDED = False
 _STATS_LOCK = threading.Lock()
 _EMAIL_STATS: Dict[str, Any] = {
     "queued": 0,
@@ -293,12 +296,42 @@ def _email_worker_loop() -> None:
     while True:
         item = _EMAIL_QUEUE.get()
         try:
-            to_email, subject, body, is_html = item
-            send_email_with_status(to_email, subject, body, is_html=is_html)
+            with _WORKER_EXEC_LOCK:
+                if _WORKER_SUSPENDED:
+                    continue
+                to_email, subject, body, is_html = item
+                send_email_with_status(to_email, subject, body, is_html=is_html)
         except Exception as exc:
             logger.error("[EMAIL WORKER ERROR] error_type=%s", type(exc).__name__)
         finally:
             _EMAIL_QUEUE.task_done()
+
+
+def _drain_email_queue_locked() -> None:
+    while True:
+        try:
+            _EMAIL_QUEUE.get_nowait()
+            _EMAIL_QUEUE.task_done()
+        except queue.Empty:
+            break
+
+
+@contextmanager
+def suspend_email_worker_for_tests():
+    """
+    Suspends background `_email_worker_loop` deliveries and waits for any in-flight
+    delivery to exit before module-level SMTP/DNS patches run in unit tests.
+    """
+    global _WORKER_SUSPENDED
+    _WORKER_SUSPENDED = True
+    _drain_email_queue_locked()
+    with _WORKER_EXEC_LOCK:
+        pass
+    try:
+        yield
+    finally:
+        _drain_email_queue_locked()
+        _WORKER_SUSPENDED = False
 
 
 def _ensure_worker_started() -> None:

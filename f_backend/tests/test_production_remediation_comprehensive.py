@@ -435,40 +435,53 @@ class TestProductionRemediationComprehensive(unittest.TestCase):
     # ── 6. Email Auth Failure, Retryable Transient Error & Secret Protection ──
 
     def test_10_email_auth_permanent_vs_transient_retry(self):
-        from services.email_service import send_email_with_status
+        from services.email_service import send_email_with_status, suspend_email_worker_for_tests
 
-        orig = {k: os.environ.get(k) for k in ("RESEND_API_KEY", "SMTP_EMAIL", "SMTP_PASSWORD", "SMTP_HOST", "SMTP_SERVER", "SMTP_PORT")}
+        env_keys = (
+            "RESEND_API_KEY",
+            "SMTP_EMAIL",
+            "SMTP_PASSWORD",
+            "SMTP_HOST",
+            "SMTP_SERVER",
+            "SMTP_PORT",
+            "SMTP_USE_SSL",
+            "SMTP_USE_TLS",
+        )
+        orig = {k: os.environ.get(k) for k in env_keys}
         try:
-            os.environ["RESEND_API_KEY"] = "re_prepfly_rotated_disabled"
-            os.environ["SMTP_EMAIL"] = "noreply@prepfly.test"
-            os.environ["SMTP_PASSWORD"] = "TopSecretSmtp99!"
-            os.environ["SMTP_HOST"] = "mail.example.test"
-            os.environ["SMTP_PORT"] = "587"
+            with suspend_email_worker_for_tests():
+                os.environ["RESEND_API_KEY"] = "re_prepfly_rotated_disabled"
+                os.environ["SMTP_EMAIL"] = "noreply@prepfly.test"
+                os.environ["SMTP_PASSWORD"] = "TopSecretSmtp99!"
+                os.environ["SMTP_HOST"] = "mail.example.test"
+                os.environ["SMTP_PORT"] = "587"
+                os.environ.pop("SMTP_USE_SSL", None)
+                os.environ.pop("SMTP_USE_TLS", None)
 
-            # Permanent SMTP authentication failure must NOT retry multiple attempts
-            with patch("services.email_service._resolve_ipv4_targets", return_value=["127.0.0.1"]), \
-                 patch("services.email_service.smtplib.SMTP") as mock_smtp:
-                inst = MagicMock()
-                inst.login.side_effect = smtplib.SMTPAuthenticationError(535, b"5.7.8 Authentication failed")
-                mock_smtp.return_value.__enter__.return_value = inst
-                with self.assertLogs("prepfly.email", level="INFO") as caplog:
-                    res_auth = send_email_with_status("user@example.com", "Login OTP", "<p>112233</p>", max_retries=3)
-            self.assertFalse(res_auth["ok"])
-            self.assertFalse(res_auth["retryable"])
-            self.assertEqual(res_auth["attempts"], 1)
-            self.assertNotIn("TopSecretSmtp99!", "\n".join(caplog.output))
-            self.assertNotIn("112233", "\n".join(caplog.output))
+                # Permanent SMTP authentication failure must NOT retry multiple attempts
+                with patch("services.email_service._resolve_ipv4_targets", return_value=["127.0.0.1"]), \
+                     patch("services.email_service.smtplib.SMTP") as mock_smtp:
+                    inst = MagicMock()
+                    inst.login.side_effect = smtplib.SMTPAuthenticationError(535, b"5.7.8 Authentication failed")
+                    mock_smtp.return_value.__enter__.return_value = inst
+                    with self.assertLogs("prepfly.email", level="INFO") as caplog:
+                        res_auth = send_email_with_status("user@example.com", "Login OTP", "<p>112233</p>", max_retries=3)
+                self.assertFalse(res_auth["ok"])
+                self.assertFalse(res_auth["retryable"])
+                self.assertEqual(res_auth["attempts"], 1)
+                self.assertNotIn("TopSecretSmtp99!", "\n".join(caplog.output))
+                self.assertNotIn("112233", "\n".join(caplog.output))
 
-            # Transient 421 error retries and succeeds cleanly on attempt 2
-            with patch("services.email_service._resolve_ipv4_targets", return_value=["127.0.0.1"]), \
-                 patch("services.email_service.time.sleep", return_value=None), \
-                 patch("services.email_service.smtplib.SMTP") as mock_smtp:
-                inst2 = MagicMock()
-                inst2.send_message.side_effect = [smtplib.SMTPResponseException(421, b"Try again later"), None]
-                mock_smtp.return_value.__enter__.return_value = inst2
-                res_ok = send_email_with_status("user@example.com", "Login OTP", "<p>998877</p>", max_retries=2)
-            self.assertTrue(res_ok["ok"])
-            self.assertEqual(res_ok["attempts"], 2)
+                # Transient 421 error retries and succeeds cleanly on attempt 2
+                with patch("services.email_service._resolve_ipv4_targets", return_value=["127.0.0.1"]), \
+                     patch("services.email_service.time.sleep", return_value=None), \
+                     patch("services.email_service.smtplib.SMTP") as mock_smtp:
+                    inst2 = MagicMock()
+                    inst2.send_message.side_effect = [smtplib.SMTPResponseException(421, b"Try again later"), None]
+                    mock_smtp.return_value.__enter__.return_value = inst2
+                    res_ok = send_email_with_status("user@example.com", "Login OTP", "<p>998877</p>", max_retries=2)
+                self.assertTrue(res_ok["ok"])
+                self.assertEqual(res_ok["attempts"], 2)
         finally:
             for k, v in orig.items():
                 if v is None:

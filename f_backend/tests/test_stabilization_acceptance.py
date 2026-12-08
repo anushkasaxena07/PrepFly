@@ -217,36 +217,40 @@ class TestStabilizationAcceptance(unittest.TestCase):
     # ── Phase 4: Email Delivery (465/587, Retries, Safe Logs, Queue) ──────────
 
     def test_05_email_delivery_465_fallback_to_587_and_no_secret_leak(self):
-        from services.email_service import enqueue_email, get_email_queue_stats, send_email_sync
+        from services.email_service import enqueue_email, get_email_queue_stats, send_email_sync, suspend_email_worker_for_tests
 
         smtp_secret = "SuperSecretSmtpPass_98765"
-        orig_env = {k: os.environ.get(k) for k in ("RESEND_API_KEY", "SMTP_EMAIL", "SMTP_PASSWORD", "SMTP_PORT")}
+        env_keys = ("RESEND_API_KEY", "SMTP_EMAIL", "SMTP_PASSWORD", "SMTP_PORT", "SMTP_HOST", "SMTP_SERVER", "SMTP_USE_SSL", "SMTP_USE_TLS")
+        orig_env = {k: os.environ.get(k) for k in env_keys}
         try:
-            os.environ["RESEND_API_KEY"] = "re_prepfly_rotated_disabled"
-            os.environ["SMTP_EMAIL"] = "noreply@prepfly.test"
-            os.environ["SMTP_PASSWORD"] = smtp_secret
-            os.environ["SMTP_PORT"] = "465"
+            with suspend_email_worker_for_tests():
+                os.environ["RESEND_API_KEY"] = "re_prepfly_rotated_disabled"
+                os.environ["SMTP_EMAIL"] = "noreply@prepfly.test"
+                os.environ["SMTP_PASSWORD"] = smtp_secret
+                os.environ["SMTP_PORT"] = "465"
+                os.environ.pop("SMTP_USE_SSL", None)
+                os.environ.pop("SMTP_USE_TLS", None)
 
-            mock_tls_server = MagicMock()
-            with patch("services.email_service.smtplib.SMTP_SSL", side_effect=TimeoutError("SSL 465 timeout")), \
-                 patch("services.email_service.smtplib.SMTP") as mock_smtp, \
-                 patch("services.email_service._resolve_ipv4_targets", return_value=["127.0.0.1"]):
-                mock_smtp.return_value.__enter__.return_value = mock_tls_server
+                mock_tls_server = MagicMock()
+                with patch("services.email_service.smtplib.SMTP_SSL", side_effect=TimeoutError("SSL 465 timeout")), \
+                     patch("services.email_service.smtplib.SMTP") as mock_smtp, \
+                     patch("services.email_service._resolve_ipv4_targets", return_value=["127.0.0.1"]):
+                    mock_smtp.return_value.__enter__.return_value = mock_tls_server
 
-                with self.assertLogs("prepfly.email", level="INFO") as caplog:
-                    ok = send_email_sync("user@example.com", "OTP Code", "<p>123456</p>", max_retries=1)
+                    with self.assertLogs("prepfly.email", level="INFO") as caplog:
+                        ok = send_email_sync("user@example.com", "OTP Code", "<p>123456</p>", max_retries=1)
 
-            self.assertTrue(ok)
-            mock_tls_server.starttls.assert_called_once()
-            mock_tls_server.send_message.assert_called_once()
-            joined_logs = "\n".join(caplog.output)
-            self.assertNotIn(smtp_secret, joined_logs)
+                self.assertTrue(ok)
+                mock_tls_server.starttls.assert_called_once()
+                mock_tls_server.send_message.assert_called_once()
+                joined_logs = "\n".join(caplog.output)
+                self.assertNotIn(smtp_secret, joined_logs)
 
-            # Enqueue should return immediately without blocking caller even if SMTP unreachable
-            with patch("services.email_service.send_email_sync", return_value=False):
-                queued = enqueue_email("user@example.com", "Async Notice", "<p>Hi</p>")
-            self.assertTrue(queued)
-            self.assertGreaterEqual(get_email_queue_stats()["queued"], 1)
+                # Enqueue should return immediately without blocking caller even if SMTP unreachable
+                with patch("services.email_service.send_email_sync", return_value=False):
+                    queued = enqueue_email("user@example.com", "Async Notice", "<p>Hi</p>")
+                self.assertTrue(queued)
+                self.assertGreaterEqual(get_email_queue_stats()["queued"], 1)
         finally:
             for k, v in orig_env.items():
                 if v is None:
