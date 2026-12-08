@@ -108,6 +108,11 @@ export default function Login() {
         localStorage.setItem("admin_access_token", data.access_token);
       }
     }
+    if (data.organization_id) {
+      localStorage.setItem("organization_id", data.organization_id);
+    } else {
+      localStorage.removeItem("organization_id");
+    }
     const userObj = {
       email: data.email,
       name: data.name || (isAdmin ? "Aditya" : ""),
@@ -115,7 +120,7 @@ export default function Login() {
       phone: data.phone || "",
       avatar: data.avatar || "",
       _id: data.user_id || data.id || "user_default",
-      organization_id: data.organization_id || "d258e381-6a6e-4376-8bf2-2865731b1939"
+      organization_id: data.organization_id || null
     };
     localStorage.setItem("user", JSON.stringify(userObj));
     if (isSuperAdmin) {

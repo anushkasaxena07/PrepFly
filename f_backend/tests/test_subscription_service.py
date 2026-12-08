@@ -479,5 +479,45 @@ class TestSubscriptionService(unittest.TestCase):
         self.assertNotIn("updated_at", seen_payloads[1])
         self.assertEqual(res.data[0]["id"], "org_1")
 
+    def test_independent_candidate_not_blocked_by_stale_expired_org_param(self):
+        """Independent candidates without org membership must not be locked out by stale client ?org_id params."""
+        import uuid
+        import jwt
+        from app import app, _get_jwt_secret, user_response
+        from services.subscription_service import get_supabase
+
+        sb = get_supabase()
+        expired_org_id = f"org_exp_stale_{uuid.uuid4().hex[:6]}"
+        indep_user_id = f"indep_{uuid.uuid4().hex[:8]}"
+
+        sb.table("organization").insert({
+            "id": expired_org_id,
+            "name": "Expired Demo Org",
+            "subscription_status": "EXPIRED",
+            "current_plan": "Expired"
+        }).execute()
+        sb.table("users").insert({
+            "id": indep_user_id,
+            "email": f"{indep_user_id}@example.com",
+            "name": "Independent Student",
+            "role": "candidate",
+            "organization_id": None
+        }).execute()
+
+        payload = user_response({"id": indep_user_id, "email": f"{indep_user_id}@example.com", "role": "candidate", "name": "Independent Student"})
+        self.assertIsNone(payload["organization_id"])
+        decoded = jwt.decode(payload["access_token"], _get_jwt_secret(), algorithms=["HS256"])
+        self.assertIsNone(decoded["organization_id"])
+
+        client = app.test_client()
+        res = client.get(
+            f"/subscription/status?org_id={expired_org_id}",
+            headers={"Authorization": f"Bearer {payload['access_token']}"}
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertFalse(body["is_blocked"])
+        self.assertNotEqual(body["subscription_status"], "EXPIRED")
+
 if __name__ == "__main__":
     unittest.main()

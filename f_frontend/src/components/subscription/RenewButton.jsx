@@ -38,7 +38,7 @@ export default function RenewButton({ apiFetch, orgId, onSuccess, onError, label
     setShowMethodsModal(false);
     setIsProcessing(true);
     const fetchFn = getFetch();
-    const targetOrgId = orgId || localStorage.getItem("organization_id") || localStorage.getItem("user_id") || "d258e381-6a6e-4376-8bf2-2865731b1939";
+    const targetOrgId = orgId || localStorage.getItem("admin_org_id") || localStorage.getItem("organization_id") || localStorage.getItem("user_id") || "org_default";
 
     let orderData = null;
     try {

@@ -13,12 +13,24 @@ def api_subscription_status():
         p = _get_optional_user()
         requested_org = request.args.get("organization_id") or request.args.get("org_id") or request.args.get("user_id")
         
-        if p and p.get("role") != "SUPER_ADMIN":
-            token_org = p.get("organization_id")
-            if token_org and requested_org and str(requested_org) != str(token_org):
-                return jsonify({"error": "Forbidden: Cannot access subscription of another organization"}), 403
-
-        org_id = requested_org if (p and p.get("role") == "SUPER_ADMIN") else ((p.get("organization_id") if p and p.get("organization_id") else requested_org) or "org_default")
+        if p:
+            role = str(p.get("role") or "").strip().upper()
+            if role in ("SUPER_ADMIN", "SUPERADMIN", "SUPER ADMIN"):
+                org_id = requested_org or p.get("organization_id") or "org_default"
+            elif role in ("ADMIN", "ORGANIZATION ADMIN"):
+                token_org = p.get("organization_id")
+                if token_org and requested_org and str(requested_org) != str(token_org):
+                    return jsonify({"error": "Forbidden: Cannot access subscription of another organization"}), 403
+                org_id = token_org or requested_org or "org_default"
+            else:
+                token_org = p.get("organization_id")
+                if token_org and requested_org and str(requested_org) != str(token_org):
+                    return jsonify({"error": "Forbidden: Cannot access subscription of another organization"}), 403
+                org_id = token_org
+                if not org_id:
+                    return jsonify(get_org_subscription_status(None)), 200
+        else:
+            org_id = requested_org or "org_default"
         status = get_org_subscription_status(org_id)
         return jsonify(status), 200
     except Exception as e:

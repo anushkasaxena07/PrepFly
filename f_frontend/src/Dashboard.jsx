@@ -368,19 +368,60 @@ export default function Dashboard() {
   const [isOrgExpired, setIsOrgExpired] = useState(false);
 
   useEffect(() => {
+    let active = true;
     if (user?.role === "SUPER_ADMIN") {
       setIsOrgExpired(false);
       return;
     }
-    const orgId = user?.organization_id || localStorage.getItem("organization_id") || localStorage.getItem("user_id") || "org_default";
-    fetchSubscriptionStatus(apiFetch, orgId).then((sub) => {
-      if (sub && (sub.is_blocked || sub.subscription_status === 'EXPIRED')) {
-        setIsOrgExpired(true);
-      } else {
-        setIsOrgExpired(false);
+    const token = localStorage.getItem("access_token");
+    if (!token) {
+      setIsOrgExpired(false);
+      return;
+    }
+
+    const checkAffiliationAndSub = async () => {
+      try {
+        let verifiedOrgId = null;
+        const collegeRes = await apiFetch(`/student/my-college`);
+        if (collegeRes && collegeRes.ok) {
+          const collegeData = await collegeRes.json();
+          verifiedOrgId = collegeData?.college?.id || null;
+          // Self-heal stale hardcoded demo org cached by older login builds
+          if (!verifiedOrgId) {
+            if (localStorage.getItem("organization_id")) {
+              localStorage.removeItem("organization_id");
+            }
+            if (user?.organization_id) {
+              try {
+                const updated = { ...user, organization_id: null };
+                localStorage.setItem("user", JSON.stringify(updated));
+              } catch {}
+            }
+            if (active) setIsOrgExpired(false);
+            return;
+          }
+        } else {
+          const rawOrg = user?.organization_id || localStorage.getItem("organization_id");
+          verifiedOrgId = rawOrg && rawOrg !== "org_default" ? rawOrg : null;
+        }
+
+        if (!verifiedOrgId) {
+          if (active) setIsOrgExpired(false);
+          return;
+        }
+
+        const sub = await fetchSubscriptionStatus(apiFetch, verifiedOrgId);
+        if (active) {
+          setIsOrgExpired(Boolean(sub && (sub.is_blocked || sub.subscription_status === 'EXPIRED')));
+        }
+      } catch {
+        if (active) setIsOrgExpired(false);
       }
-    }).catch(() => setIsOrgExpired(false));
-  }, [user]);
+    };
+
+    checkAffiliationAndSub();
+    return () => { active = false; };
+  }, [user?._id, user?.role]);
 
   const safeUser = user || {};
   const firstName = (safeUser.name || "Anushka").split(" ")[0];

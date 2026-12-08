@@ -1174,20 +1174,30 @@ def user_response(user: dict) -> dict:
         role = "SUPER_ADMIN"
     else:
         role = raw_role
+    org_id = user.get("organization_id") or None
+    if not org_id and user.get("id"):
+        try:
+            mem = supabase.table("org_memberships").select("organization_id").eq("user_id", user["id"]).eq("status", "active").execute()
+            if mem and mem.data:
+                org_id = mem.data[0].get("organization_id")
+        except Exception:
+            pass
     access_token = jwt.encode({
         "sub": user["id"],
         "email": email,
         "role": role,
+        "organization_id": org_id,
         "exp": datetime.utcnow() + timedelta(days=7)
     }, _get_jwt_secret(), algorithm="HS256")
     return {
-        "email":        email,
-        "user_id":      user["id"],
-        "name":         user.get("name", ""),
-        "role":         role,
-        "phone":        user.get("phone", ""),
-        "avatar":       user.get("avatar", ""),
-        "access_token": access_token,
+        "email":           email,
+        "user_id":         user["id"],
+        "name":            user.get("name", ""),
+        "role":            role,
+        "phone":           user.get("phone", ""),
+        "avatar":          user.get("avatar", ""),
+        "organization_id": org_id,
+        "access_token":    access_token,
     }
 
 def _get_user_or_error():
@@ -9363,13 +9373,37 @@ def admin_subscription():
 def public_subscription_status():
     if request.method == "OPTIONS":
         return Response("", status=200)
-    org_id = request.args.get("org_id", "").strip() or request.args.get("organization_id", "").strip()
-    if not org_id:
-        p = _get_optional_user()
-        if p:
+    requested_org = request.args.get("org_id", "").strip() or request.args.get("organization_id", "").strip()
+    p = _get_optional_user()
+    if p:
+        role = str(p.get("role") or "").strip().upper()
+        if role in ("SUPER_ADMIN", "SUPERADMIN", "SUPER ADMIN"):
+            org_id = requested_org or p.get("organization_id") or "org_default"
+        elif role in ("ADMIN", "ORGANIZATION ADMIN"):
+            org_id = p.get("organization_id") or requested_org or "org_default"
+        else:
+            # Candidate/student: derive organization strictly from server membership,
+            # never treating stale/demo client fallbacks as a forced org affiliation.
             org_id = p.get("organization_id")
-    if not org_id:
-        org_id = "org_default"
+            uid = p.get("sub") or p.get("id")
+            if not org_id and uid:
+                try:
+                    m_res = supabase.table("org_memberships").select("organization_id").eq("user_id", uid).eq("status", "active").execute()
+                    if m_res and m_res.data:
+                        org_id = m_res.data[0].get("organization_id")
+                except Exception:
+                    pass
+                if not org_id:
+                    try:
+                        u_res = supabase.table("users").select("organization_id").eq("id", uid).execute()
+                        if u_res and u_res.data:
+                            org_id = u_res.data[0].get("organization_id")
+                    except Exception:
+                        pass
+            if not org_id:
+                return jsonify(get_org_subscription_status(None)), 200
+    else:
+        org_id = requested_org or "org_default"
     status_data = get_org_subscription_status(org_id)
     return jsonify(status_data), 200
 
